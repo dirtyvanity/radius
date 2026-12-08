@@ -50,6 +50,12 @@ type ControllerSources struct {
 	Verifier  model.SourceVerifier
 }
 
+// Validate reports whether c can enable source records for a runtime whose
+// deployment engine is submitter. A nil c is valid and disables them.
+func (c *ControllerSources) Validate(submitter string) error {
+	return c.validate(submitter)
+}
+
 func (c *ControllerSources) validate(submitter string) error {
 	if c == nil {
 		return nil

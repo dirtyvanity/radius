@@ -67,12 +67,12 @@ func controllerAuthority(t *testing.T, f *authorityFixture, v model.SourceVerifi
 }
 
 // sourceGeneration returns the current policy generation of a's store,
-// advancing it to 1 if it has none.
+// advancing it to 1 if it has none, with its mapping publication complete.
 func sourceGeneration(t *testing.T, a *Authority) uint64 {
 	t.Helper()
 	s, ok := a.options.Store.(*Store)
 	require.True(t, ok, "the authority must use a *Store")
-	return currentGeneration(t, s)
+	return publishedGeneration(t, s)
 }
 
 func issueSource(t *testing.T, a *Authority) *model.Record {
@@ -862,7 +862,7 @@ func sourceProviderFixture(t *testing.T) (*providerFixture, *ProviderAuthority, 
 	approval.Submitter = controllerComponent
 	prov := sourceProvenance()
 	approval.Provenance = &prov
-	record, etag, err := p.store.CreateSourceRecord(t.Context(), approval, policyGeneration(t, p.store, approval), time.Time{}, admitAll)
+	record, etag, err := p.store.CreateSourceRecord(t.Context(), approval, publishedGeneration(t, p.store), time.Time{}, admitAll)
 	require.NoError(t, err)
 	work := parentWork()
 	binding, err := model.BindInput(work.ResourceID, work.Action, containerOwner, work.Input)

@@ -118,6 +118,19 @@ func NewOptions(ctx context.Context, config *Config) (*Options, error) {
 		}
 	}
 
+	var cfg *kube_rest.Config
+	if config.UCP.Kind == ucpconfig.UCPConnectionKindKubernetes {
+		cfg, err = kubeutil.NewClientConfig(&kubeutil.ConfigOptions{
+			// TODO: Allow to use custom context via configuration. - https://github.com/radius-project/radius/issues/5433
+			ContextName: "",
+			QPS:         kubeutil.DefaultServerQPS,
+			Burst:       kubeutil.DefaultServerBurst,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to get kubernetes config: %w", err)
+		}
+	}
+
 	// The runtime is built before the fence, while UCP's connection is not yet
 	// set, so its Azure metadata lookup is bound after the connection below.
 	azure := newAzureMetadata(config)
@@ -125,7 +138,11 @@ func NewOptions(ctx context.Context, config *Config) (*Options, error) {
 	if azure != nil {
 		lookup = azure
 	}
-	options.Execution, err = NewExecutionRuntime(config, databaseClient, options.UserAuthorization, lookup)
+	// The controller host is built first so the runtime binds controller
+	// deployment PUTs against the same live source verifier that issues their
+	// records. Without a host, controller source records stay disabled.
+	options.Controller = newControllerHost(ctx, config, databaseClient, cfg, lookup, options.UserAuthorization)
+	options.Execution, err = NewExecutionRuntime(config, databaseClient, options.UserAuthorization, lookup, controllerSource(options.Controller))
 	if err != nil {
 		return nil, err
 	}
@@ -151,19 +168,6 @@ func NewOptions(ctx context.Context, config *Config) (*Options, error) {
 		return nil, err
 	}
 
-	var cfg *kube_rest.Config
-	if config.UCP.Kind == ucpconfig.UCPConnectionKindKubernetes {
-		cfg, err = kubeutil.NewClientConfig(&kubeutil.ConfigOptions{
-			// TODO: Allow to use custom context via configuration. - https://github.com/radius-project/radius/issues/5433
-			ContextName: "",
-			QPS:         kubeutil.DefaultServerQPS,
-			Burst:       kubeutil.DefaultServerBurst,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get kubernetes config: %w", err)
-		}
-	}
-
 	options.UCP, err = ucpconfig.NewConnectionFromUCPConfig(&config.UCP, cfg, config.Authorization)
 	if err != nil {
 		return nil, err
@@ -174,8 +178,6 @@ func NewOptions(ctx context.Context, config *Config) (*Options, error) {
 			return nil, err
 		}
 	}
-
-	options.Controller = newControllerHost(ctx, config, databaseClient, cfg)
 
 	return &options, nil
 }

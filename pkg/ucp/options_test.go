@@ -44,3 +44,22 @@ userAuthorization:
 		})
 	}
 }
+
+// Not parallel: an in-cluster environment without a service account token
+// makes the Kubernetes connection config unreadable.
+func TestNewOptionsKubernetesConfigUnavailable(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+	config, err := LoadConfig([]byte(`
+databaseProvider:
+  provider: inmemory
+queueProvider:
+  provider: inmemory
+  name: test
+ucp:
+  kind: kubernetes
+`))
+	require.NoError(t, err)
+	_, err = NewOptions(t.Context(), config)
+	require.ErrorContains(t, err, "failed to get kubernetes config")
+}

@@ -549,6 +549,12 @@ func TestControllerAuthorityAdapters(t *testing.T) {
 			require.Len(t, f.expanded, before)
 		}
 	})
+	t.Run("a source type without an input loader is denied", func(t *testing.T) {
+		approval, prov := record.Approval, *record.Approval.Provenance
+		prov.Source.Kind = "GitRepository"
+		approval.Provenance = &prov
+		requireAuthorityCode(t, a.CheckNamespace(ctx, approval), v1.CodeGrantScopeExceeded)
+	})
 	t.Run("protected source is denied on direct and held checks", func(t *testing.T) {
 		saved := a.sourceAdmission
 		a.sourceAdmission.ControlPlaneNamespace = source.prov.Namespace.Name
