@@ -5,25 +5,37 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
 	v1 "github.com/radius-project/radius/pkg/armrpc/api/v1"
 	model "github.com/radius-project/radius/pkg/authz/execution"
+	"github.com/radius-project/radius/pkg/components/database"
 )
 
-// DeriveSourceDeletion captures the exact live source and delegates to B's
-// inventory-derived delete-only authority. The request supplies no resource IDs,
-// bounds, subject or provenance. Current namespace mappings are not consulted.
-// Each result preserves B's subject/application/environment inventory partition;
-// callers must retain all records rather than selecting one or merging bounds.
+// DeriveSourceDeletion delegates to B's inventory-derived delete-only
+// authority for the exact source incarnation the trusted reader confirms is
+// terminating or, for a DeploymentTemplate, gone. The request supplies no
+// resource IDs, bounds, subject or provenance, and current namespace mappings
+// are not consulted. Each result preserves B's subject/application/environment
+// inventory partition; callers must retain all records rather than selecting
+// one or merging bounds.
 //
-// The host must serialize the deletion transition with creation admission and
-// call RevokeSource before cleanup begins. Derivation deliberately does not
-// revoke: retries reuse active delete records. No route or durable lifecycle
-// serialization is installed by this adapter.
+// Provenance is the one UCP verified and stored when it issued the source's
+// records (StoredSourceProvenance), not a live owner-chain read, so recorded
+// outputs of a source whose owner UCP cannot read, or of a vanished template,
+// can still get delete-only records. B re-verifies that provenance on issuance
+// and every use; deletionVerifier accepts it without a live owner read only
+// once the source's deletion marker has reached Cleanup. Only a terminating
+// source with no stored record falls back to a live, verified capture.
+//
+// Revocation belongs to the durable SourceDeletionLifecycle, which fences
+// creation and revokes the source's sealed work before cleanup begins.
+// Derivation deliberately does not revoke: retries reuse active delete
+// records.
 func (a *ControllerAuthority) DeriveSourceDeletion(ctx context.Context, req *http.Request, source model.ObjectKey) ([]*model.Record, error) {
-	prov, err := a.captureDeletionSource(ctx, req, source)
+	prov, err := a.deletionProvenance(ctx, req, source)
 	if err != nil {
 		return nil, err
 	}
@@ -38,13 +50,50 @@ func (a *ControllerAuthority) DeriveSourceDeletion(ctx context.Context, req *htt
 	return authority.DeriveDeleteOnly(ctx, prov)
 }
 
-// CheckSourceDeletionCallback binds a selected record to the exact live source
-// whose coordinator is requesting cleanup. It rejects records for another
-// source, even if the same controller may otherwise use that record. It
-// requires the exact held root operation anchor; controller polling transport
-// must still propagate that anchor rather than infer one from status.
+// deletionProvenance authenticates the caller and returns the provenance
+// DeriveSourceDeletion issues under. Stored provenance that binds the source
+// UID inconsistently fails closed; it never falls back to a live read.
+func (a *ControllerAuthority) deletionProvenance(ctx context.Context, req *http.Request, source model.ObjectKey) (model.Provenance, error) {
+	if err := a.authenticateDeletion(ctx, req); err != nil {
+		return model.Provenance{}, err
+	}
+	ref, vanished, err := a.readTrustedSource(ctx, req, source)
+	if err != nil {
+		return model.Provenance{}, err
+	}
+	if a.deletions != nil {
+		prov, err := a.deletions.StoredSourceProvenance(ctx, ref, a.component)
+		if err == nil {
+			return prov, nil
+		}
+		if !errors.Is(err, errNoStoredProvenance) {
+			return model.Provenance{}, denial(deletionErrorCode(err), req, err)
+		}
+	}
+	if vanished {
+		return model.Provenance{}, denial(v1.CodeGrantScopeExceeded, req, errNoStoredProvenance)
+	}
+	prov, err := a.readDeletionSource(ctx, req, source)
+	if err != nil {
+		return model.Provenance{}, err
+	}
+	if prov.Ref() != ref {
+		return model.Provenance{}, denial(v1.CodeGrantScopeExceeded, req, fmt.Errorf("live capture differs from the trusted source read"))
+	}
+	return prov, nil
+}
+
+// CheckSourceDeletionCallback binds a selected record to the exact source
+// incarnation whose coordinator is requesting cleanup, as the trusted reader
+// confirms it terminating or vanished. It rejects records for another source,
+// even if the same controller may otherwise use that record. It requires the
+// exact held root operation anchor; controller polling transport must still
+// propagate that anchor rather than infer one from status.
 func (a *ControllerAuthority) CheckSourceDeletionCallback(ctx context.Context, source model.ObjectKey, anchor CallbackAnchor, req *http.Request) error {
-	prov, err := a.captureDeletionSource(ctx, req, source)
+	if err := a.authenticateDeletion(ctx, req); err != nil {
+		return err
+	}
+	ref, _, err := a.readTrustedSource(ctx, req, source)
 	if err != nil {
 		return err
 	}
@@ -53,7 +102,7 @@ func (a *ControllerAuthority) CheckSourceDeletionCallback(ctx context.Context, s
 		return err
 	}
 	record := held.Record
-	if record.Approval.Provenance == nil || record.Approval.Provenance.Ref() != prov.Ref() {
+	if record.Approval.Provenance == nil || record.Approval.Provenance.Ref() != ref {
 		return denial(v1.CodeGrantScopeExceeded, req, fmt.Errorf("delete record belongs to another source"))
 	}
 	return a.checkDeletionCallback(ctx, anchor, req)
@@ -88,34 +137,6 @@ func (a *ControllerAuthority) checkDeletionCallback(ctx context.Context, anchor 
 	return a.authority.CheckCallback(ctx, anchor, req)
 }
 
-// RevokeSource ends records for a live Radius source UID through the canonical
-// Store.RevokeObject scan, including records that name that UID as an owner.
-// It grants no cleanup authority for descendant sources: each inventory remains
-// bound to its originating source UID and needs separate deletion derivation.
-//
-// This is an explicit host-observed lifecycle transition, not part of derive or
-// polling retries. Repeating it revokes new delete-only records as well. A host
-// must persist/serialize that transition across restarts and handle disappeared
-// owners through trusted lifecycle observation; live capture fails closed when
-// a source or owner has already disappeared. No such observer is installed here.
-func (a *ControllerAuthority) RevokeSource(ctx context.Context, req *http.Request, source model.ObjectKey) ([]string, error) {
-	prov, err := a.captureDeletionSource(ctx, req, source)
-	if err != nil {
-		return nil, err
-	}
-	revoker, ok := a.authority.options.Store.(interface {
-		RevokeObject(context.Context, string, model.NamespaceKey, string) ([]string, error)
-	})
-	if !ok {
-		return nil, denial(v1.CodeAuthorizationUnavailable, req, fmt.Errorf("source revocation store is unavailable"))
-	}
-	ended, err := revoker.RevokeObject(ctx, prov.ClusterID, prov.Namespace, prov.Source.UID)
-	if err != nil {
-		return ended, denial(v1.CodeAuthorizationUnavailable, req, err)
-	}
-	return ended, nil
-}
-
 func (a *ControllerAuthority) authenticateDeletion(ctx context.Context, req *http.Request) error {
 	if err := a.authority.enabled(); err != nil {
 		return err
@@ -126,12 +147,36 @@ func (a *ControllerAuthority) authenticateDeletion(ctx context.Context, req *htt
 	return nil
 }
 
-func (a *ControllerAuthority) captureDeletionSource(ctx context.Context, req *http.Request, source model.ObjectKey) (model.Provenance, error) {
-	if err := a.authenticateDeletion(ctx, req); err != nil {
-		return model.Provenance{}, err
+// readTrustedSource checks neither mode nor caller.
+func (a *ControllerAuthority) readTrustedSource(ctx context.Context, req *http.Request, source model.ObjectKey) (model.SourceRef, bool, error) {
+	if err := checkDeletionSourceType(source); err != nil {
+		return model.SourceRef{}, false, denial(v1.CodeGrantScopeExceeded, req, err)
 	}
-	if source.Group != "radapp.io" || (source.Kind != "DeploymentTemplate" && source.Kind != "DeploymentResource") {
-		return model.Provenance{}, denial(v1.CodeGrantScopeExceeded, req, fmt.Errorf("unsupported controller source type"))
+	ref, vanished, err := readTrustedDeletionRef(ctx, a.sources, source)
+	if err != nil {
+		return model.SourceRef{}, false, denial(deletionErrorCode(err), req, err)
+	}
+	if ref.ClusterID != a.authority.options.Controller.ClusterID {
+		return model.SourceRef{}, false, denial(v1.CodeGrantScopeExceeded, req, fmt.Errorf("trusted source reader returned another cluster"))
+	}
+	return ref, vanished, nil
+}
+
+// deletionErrorCode maps an inconsistent stored or read identity to
+// GrantScopeExceeded and other failures as sourceErrorCode does.
+func deletionErrorCode(err error) string {
+	if errors.Is(err, &database.ErrInvalid{}) {
+		return v1.CodeGrantScopeExceeded
+	}
+	return sourceErrorCode(err)
+}
+
+// readDeletionSource captures and verifies source and requires the trusted
+// reader to observe the same terminating incarnation. It checks neither mode
+// nor caller.
+func (a *ControllerAuthority) readDeletionSource(ctx context.Context, req *http.Request, source model.ObjectKey) (model.Provenance, error) {
+	if err := checkDeletionSourceType(source); err != nil {
+		return model.Provenance{}, denial(v1.CodeGrantScopeExceeded, req, err)
 	}
 	prov, err := a.sources.CaptureSource(ctx, source)
 	if err != nil {
@@ -158,6 +203,13 @@ func (a *ControllerAuthority) captureDeletionSource(ctx context.Context, req *ht
 		return model.Provenance{}, denial(v1.CodeGrantScopeExceeded, req, fmt.Errorf("terminating-source read differs from captured provenance"))
 	}
 	return prov, nil
+}
+
+func checkDeletionSourceType(source model.ObjectKey) error {
+	if source.Group != "radapp.io" || (source.Kind != "DeploymentTemplate" && source.Kind != "DeploymentResource") {
+		return fmt.Errorf("unsupported controller source type")
+	}
+	return nil
 }
 
 // deletionInventory delegates all storage and fence behavior to B. It only

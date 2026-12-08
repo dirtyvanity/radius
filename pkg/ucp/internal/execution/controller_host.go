@@ -26,6 +26,12 @@ const (
 	controllerHostInitialBackoff = time.Second
 	controllerHostMaxBackoff     = time.Minute
 	controllerHostPollInterval   = 30 * time.Second
+
+	// controllerMarkerGCInterval and controllerMarkerGCReads bound how often
+	// Run collects released source deletion markers and how many trusted
+	// source reads one collection makes.
+	controllerMarkerGCInterval = time.Hour
+	controllerMarkerGCReads    = 100
 )
 
 // ErrControllerAuthorityUnavailable means the host has not completed a
@@ -72,12 +78,16 @@ type ControllerHostOptions struct {
 type ControllerHost struct {
 	authority  *ControllerAuthority
 	store      *Store
+	deletions  *ControllerSourceDeletions
 	sources    ControllerHostSources
 	controller ControllerSources
 	plan       *MappingRevocationPlan
 	clusterID  string
 	mode       authz.Mode
 	clock      clock.Clock
+
+	// lastMarkerGC is read and written only by Run.
+	lastMarkerGC time.Time
 
 	snapshot atomic.Pointer[NamespacePolicySnapshot]
 	ready    atomic.Bool
@@ -102,14 +112,17 @@ func NewControllerHost(options ControllerHostOptions) (*ControllerHost, error) {
 	}
 	namespace := options.Authorization.Namespace
 	h := &ControllerHost{
-		store: options.Store, sources: options.Sources, plan: plan, clusterID: options.ClusterID,
+		store: options.Store, deletions: NewControllerSourceDeletions(options.Store),
+		sources: options.Sources, plan: plan, clusterID: options.ClusterID,
 		mode: mode, clock: options.Clock,
 		controller: ControllerSources{
 			Component: authz.Identity{Component: "controller", Namespace: namespace}.String(),
 			ClusterID: options.ClusterID,
-			Verifier:  options.Sources,
 		},
 	}
+	// The execution runtime checks delete-only records with the same
+	// verifier, so it accepts stored provenance under the same conditions.
+	h.controller.Verifier = deletionVerifier{sources: options.Sources, deletions: h.deletions, component: h.controller.Component}
 	if h.clock == nil {
 		h.clock = clock.RealClock{}
 	}
@@ -118,7 +131,7 @@ func NewControllerHost(options ControllerHostOptions) (*ControllerHost, error) {
 		work = nil
 	}
 	h.authority, err = NewControllerAuthority(AuthorityOptions{
-		Store: options.Store, Catalog: options.Catalog, Work: controllerSourceWork{inner: work, sources: options.Sources},
+		Store: fencedStore{Store: options.Store, deletions: h.deletions}, Catalog: options.Catalog, Work: controllerSourceWork{inner: work, sources: options.Sources},
 		Submitter:     authz.Identity{Component: "bicep-de", Namespace: namespace}.String(),
 		Now:           options.Now,
 		ComponentMode: mode,
@@ -203,6 +216,7 @@ func (h *ControllerHost) Run(ctx context.Context) error {
 				if err != nil && ctx.Err() == nil {
 					logger.Error(err, "Read controller mapping publication failed; will retry", "retryAfter", controllerHostPollInterval.String())
 				}
+				h.collectSourceDeletionMarkers(ctx)
 				delay = controllerHostPollInterval
 				continue
 			}
@@ -227,6 +241,26 @@ func (h *ControllerHost) Run(ctx context.Context) error {
 			return nil
 		}
 		delay, backoff = controllerHostPollInterval, controllerHostInitialBackoff
+	}
+}
+
+// collectSourceDeletionMarkers removes released source deletion markers at
+// most once per controllerMarkerGCInterval. Failures are logged and retried
+// at the next interval; they never affect the authority's availability.
+func (h *ControllerHost) collectSourceDeletionMarkers(ctx context.Context) {
+	reader, ok := h.sources.(VanishedSourceReader)
+	now := h.clock.Now()
+	if !ok || h.deletions == nil || ctx.Err() != nil || !h.lastMarkerGC.IsZero() && now.Sub(h.lastMarkerGC) < controllerMarkerGCInterval {
+		return
+	}
+	h.lastMarkerGC = now
+	removed, err := h.deletions.CollectSourceDeletionMarkers(ctx, reader, controllerMarkerGCReads)
+	logger := ucplog.FromContextOrDiscard(ctx)
+	if err != nil && ctx.Err() == nil {
+		logger.Error(err, "Collect released source deletion markers failed; will retry", "retryAfter", controllerMarkerGCInterval.String())
+	}
+	if removed > 0 {
+		logger.Info("Removed released source deletion markers", "count", removed)
 	}
 }
 
