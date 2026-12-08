@@ -46,6 +46,8 @@ import (
 // DeploymentResourceReconciler maintains passive inventory projections.
 // Only the owning DeploymentTemplate coordinator may dispatch output operations.
 type DeploymentResourceReconciler struct {
+	// Authorization describes the owning dispatcher's policy; this reconciler never dispatches.
+	Authorization    ReconcileAuthorization
 	APIReader        client.Reader
 	Discovery        discovery.DiscoveryInterface
 	KubernetesClient dynamic.Interface
@@ -81,6 +83,9 @@ func (r *DeploymentResourceReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 	if err := reader.Get(ctx, req.NamespacedName, child); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if err := r.reconcileAuthorization(ctx, reader, child); err != nil {
+		return ctrl.Result{}, err
 	}
 	if child.DeletionTimestamp != nil {
 		return r.reconcileDelete(ctx, reader, child)
