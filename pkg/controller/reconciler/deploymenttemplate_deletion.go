@@ -40,6 +40,7 @@ const (
 	reasonDeletionInProgress = "CleanupInProgress"
 	reasonDeletionPreview    = "DryRunDeletable"
 	reasonOutputsRetained    = "OutputsRetained"
+	reasonOutputShared       = "OutputShared"
 
 	// previewTimeout bounds DryRun's advisory UCP call so a stalled peer
 	// cannot hold the reconcile worker before the compatibility path runs.

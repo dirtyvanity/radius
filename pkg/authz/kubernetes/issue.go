@@ -32,6 +32,10 @@ const (
 	// path base.
 	SourceDeletePath = "/internal/execution/sources/delete"
 
+	// SourcePrunePath is the route that reports a live source's recorded
+	// outputs its latest deployment no longer declares.
+	SourcePrunePath = "/internal/execution/sources/prune"
+
 	// SourceIssueAPIVersion is the execution API version the route accepts.
 	SourceIssueAPIVersion = "2025-08-01-preview"
 
@@ -118,4 +122,52 @@ type SourceDeleteRequest struct {
 type SourceDeleteResponse struct {
 	Released bool `json:"released,omitempty"`
 	DryRun   bool `json:"dryRun,omitempty"`
+}
+
+// SourcePruneRequest names a live DeploymentTemplate whose recorded outputs
+// its latest deployment no longer declares. Like SourceDeleteRequest it
+// carries no output IDs: UCP derives the stale set from its own inventory and
+// the source's latest successful deployment record, so controller status
+// cannot select an output.
+//
+// Preview asks for DryRun's read-only plan whatever UCP's own mode is; UCP
+// then changes nothing and reports DryRun.
+type SourcePruneRequest struct {
+	Source  SourceIssueSource `json:"source"`
+	Preview bool              `json:"preview,omitempty"`
+}
+
+// Reasons UCP reports in SourcePruneResponse.Blocked. A blocked prune has no
+// stale set.
+const (
+	// PruneNoCompletedDeployment: UCP holds no deployment record for the
+	// source to prune against.
+	PruneNoCompletedDeployment = "NoCompletedDeployment"
+	// PruneDeploymentInProgress: the source's latest deployment has not
+	// finished, so its declared outputs are not settled.
+	PruneDeploymentInProgress = "DeploymentInProgress"
+	// PruneDeploymentNotSucceeded: the source's latest deployment failed or
+	// was cancelled, so it may declare only part of the template.
+	PruneDeploymentNotSucceeded = "DeploymentNotSucceeded"
+	// PruneDeploymentOutdated: the source's latest successful deployment was
+	// of another source generation or spec than the live one, so its declared
+	// outputs are not the live template's.
+	PruneDeploymentOutdated = "DeploymentOutdated"
+)
+
+// SourcePruneResponse reports UCP's stale set for a live source. UCP deletes
+// none of it yet: Deferred lists stale outputs it would delete, Pending lists
+// stale outputs with a create or delete in flight or outside the active
+// enforce epoch, and Shared lists stale outputs another source still claims,
+// which UCP never deletes for this source. Pruned is true only when Deferred
+// and Pending are empty. Blocked names why UCP has no stale set. DryRun
+// reports a preview that verified the caller and the source but read no
+// execution state.
+type SourcePruneResponse struct {
+	Pruned   bool     `json:"pruned,omitempty"`
+	Pending  []string `json:"pending,omitempty"`
+	Deferred []string `json:"deferred,omitempty"`
+	Shared   []string `json:"shared,omitempty"`
+	Blocked  string   `json:"blocked,omitempty"`
+	DryRun   bool     `json:"dryRun,omitempty"`
 }

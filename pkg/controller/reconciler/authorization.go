@@ -45,6 +45,9 @@ type ReconcileAuthorization struct {
 	// Deleter advances UCP's source deletion lifecycle for a terminating
 	// template. Enforce releases a template finalizer only on its report.
 	Deleter SourceDeleter
+	// Pruner asks UCP which outputs a live template no longer declares. UCP
+	// deletes none yet; Enforce retains those outputs and reports why.
+	Pruner SourcePruner
 }
 
 const (
@@ -52,7 +55,7 @@ const (
 	// executionRecordCondition reports the latest deployment record request,
 	// separately from the template's namespace authorization.
 	executionRecordCondition = "ExecutionRecord"
-	// deletionAuthorizedCondition reports output deletions Enforce defers.
+	// deletionAuthorizedCondition reports whether Enforce may delete outputs.
 	deletionAuthorizedCondition = "DeletionAuthorized"
 
 	reasonAuthorized    = "Authorized"
